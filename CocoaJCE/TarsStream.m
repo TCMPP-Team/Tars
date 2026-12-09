@@ -52,16 +52,21 @@
 - (NSString *)description
 {
     NSData *originData = [self data];
+    
     ASSERT_TRHOW_WS_EXCEPTION(_cursor <= originData.length);
     
-    UInt8 *buff = (UInt8 *)malloc(sizeof(UInt8) * originData.length);
-    [originData getBytes:buff length:originData.length];
+    // 使用 NSData 直接获取字节数据
+    NSData *prefixData = [NSData dataWithBytes:originData.bytes length:_cursor];
+    NSData *suffixData = [NSData dataWithBytes:(originData.bytes + _cursor) length:(originData.length - _cursor)];
+    
+    // 生成描述字符串
     NSString *description = [NSString stringWithFormat:@"%@ ^cursor %@",
-                             [NSData dataWithBytes:buff length:_cursor],
-                             [NSData dataWithBytes:(buff + _cursor) length:(originData.length - _cursor)]];
-    free(buff);
+                             prefixData,
+                             suffixData];
+
     return description;
 }
+
 
 @end
 

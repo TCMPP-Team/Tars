@@ -90,7 +90,12 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 	return size;
 }
 
+#define TARS_MAX_NESTING_DEPTH  (64)
+
 @interface TarsInputStream ()
+{
+    int _nestingDepth;
+}
 
 @property (nonatomic, retain) NSData *dataHolders;
 
@@ -101,10 +106,41 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 @synthesize headType = _headType;
 @synthesize headTag = _headTag;
 
+#pragma mark - Bounds checking
+
+- (long long)remainingLength
+{
+    if (_cursor < 0 || _cursor > _streamSize)
+        return -1;
+    return (long long)_streamSize - (long long)_cursor;
+}
+
+- (void)ensureAvailable:(long long)length
+{
+    ASSERT_TRHOW_WS_EXCEPTION(_streamBuffer != NULL || _streamSize == 0);
+    ASSERT_TRHOW_WS_EXCEPTION(length >= 0);
+    long long remaining = [self remainingLength];
+    ASSERT_TRHOW_WS_EXCEPTION(remaining >= 0 && length <= remaining);
+}
+
+- (void)advance:(long long)length
+{
+    [self ensureAvailable:length];
+    _cursor = (int)((long long)_cursor + length);
+}
+
+- (void)readHeadChecked
+{
+    ASSERT_TRHOW_WS_EXCEPTION([self readHead]);
+}
+
+#pragma mark -
+
 + (TarsInputStream *)streamWithData:(NSData *)data
 {
     if (data == nil)
         return nil;
+    ASSERT_TRHOW_WS_EXCEPTION([data length] <= (NSUInteger)INT_MAX);
 	TarsInputStream * stream = [[TarsInputStream alloc] init];
     stream.dataHolders = data;
 	stream.streamBuffer = (unsigned char *)[data bytes];
@@ -127,42 +163,44 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     return [NSData dataWithBytes:_streamBuffer length:_streamSize];
 }
 
+// 读到流末尾或头部不完整时返回 NO，并把 headType/headTag 置为无效值，
+// 避免调用方沿用上一次的旧值继续解析导致越界访问。
 - (BOOL)peakHead
 {
-	if (_cursor >= _streamSize)
-		return NO;
-	_headType = (int)(_streamBuffer[_cursor] & 0x0F);
-	_headTag = (int)(_streamBuffer[_cursor] >> 4);
-	if (_headTag >= 15)
+	if (_streamBuffer == NULL || _cursor < 0 || _cursor >= _streamSize)
 	{
-		_headTag = (int)(_streamBuffer[_cursor + 1]);
+		_headType = TARS_TYPE_UNUSED;
+		_headTag = -1;
+		return NO;
 	}
+	int type = (int)(_streamBuffer[_cursor] & 0x0F);
+	int tag = (int)(_streamBuffer[_cursor] >> 4);
+	if (tag >= 15)
+	{
+		if ((long long)_cursor + 1 >= (long long)_streamSize)
+		{
+			_headType = TARS_TYPE_UNUSED;
+			_headTag = -1;
+			return NO;
+		}
+		tag = (int)(_streamBuffer[_cursor + 1]);
+	}
+	_headType = type;
+	_headTag = tag;
 	return YES;
 }
 
 - (BOOL)readHead
 {
-	if (_cursor >= _streamSize)
+	if (![self peakHead])
 		return NO;
-    
-	_headType = (int)(_streamBuffer[_cursor] & 0x0F);
-	_headTag = (int)(_streamBuffer[_cursor] >> 4);
-	
-	if (_headTag >= 15)
-	{
-		_headTag = (int)(_streamBuffer[_cursor + 1]);
-		_cursor += 2;
-	}
-	else
-	{
-		_cursor += 1;
-	}
-	
+	_cursor += (_streamBuffer[_cursor] >> 4) >= 15 ? 2 : 1;
 	return YES;
 }
 
 - (char)readInt1
 {
+	[self ensureAvailable:1];
 	u8 val;
 	_cursor += unpack_8( &val, &_streamBuffer[_cursor] );
 	return (char)val;
@@ -170,6 +208,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (short)readInt2
 {
+	[self ensureAvailable:2];
 	u16 val;
 	_cursor += unpack_16( &val, &_streamBuffer[_cursor] );
 	return (short)val;
@@ -177,6 +216,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (int)readInt4
 {
+	[self ensureAvailable:4];
 	u32 val;
 	_cursor += unpack_32( &val, &_streamBuffer[_cursor] );
 	return (int)val;
@@ -184,6 +224,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (long long)readInt8
 {
+	[self ensureAvailable:8];
 	u64 val;
 	_cursor += unpack_64(&val, &_streamBuffer[_cursor]);
 	return (long long)val;
@@ -191,7 +232,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (long long)readInt:(int)tag
 {
-	[self readHead];
+	[self readHeadChecked];
     ASSERT_TRHOW_WS_EXCEPTION(_headTag == tag);
     switch (_headType) {
         case TARS_TYPE_ZERO:
@@ -212,26 +253,23 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (float)readFloat:(int)tag
 {
-    [self readHead];
+    [self readHeadChecked];
     ASSERT_TRHOW_WS_EXCEPTION(_headTag == tag);
 	ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_FLOAT);
-    float val;
-	_cursor += unpack_32((u32 *)&val, &_streamBuffer[_cursor]);
-	return val;
+    return [self readFloat];
 }
 
 - (double)readDouble:(int)tag
 {
-    [self readHead];
+    [self readHeadChecked];
     ASSERT_TRHOW_WS_EXCEPTION(_headTag == tag);
 	ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_DOUBLE);
-    double val;
-	_cursor += unpack_64((u64 *)&val, &_streamBuffer[_cursor]);
-	return val;
+    return [self readDouble];
 }
 
 - (float)readFloat
 {
+    [self ensureAvailable:4];
     float val;
 	_cursor += unpack_32((u32 *)&val, &_streamBuffer[_cursor]);
 	return val;
@@ -239,6 +277,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (double)readDouble
 {
+    [self ensureAvailable:8];
     double val;
 	_cursor += unpack_64((u64 *)&val, &_streamBuffer[_cursor]);
 	return val;
@@ -246,24 +285,28 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
 
 - (unsigned char *)readBytes:(unsigned int)length
 {
-    ASSERT_TRHOW_WS_EXCEPTION(_cursor + length <= _streamSize);
-    unsigned char *bytes = (unsigned char *)malloc(length);
-    memcpy(bytes, &_streamBuffer[_cursor], length);
+    [self ensureAvailable:(long long)length];
+    unsigned char *bytes = (unsigned char *)malloc(length > 0 ? length : 1);
+    ASSERT_TRHOW_WS_EXCEPTION(bytes != NULL);
+    if (length > 0)
+        memcpy(bytes, &_streamBuffer[_cursor], length);
     _cursor += length;
     return bytes;
 }
 
 - (void)skip:(unsigned int)lenght
 {
-    _cursor += lenght;
-    if (_cursor > _streamSize)
-        _cursor = _streamSize;
+    long long remaining = [self remainingLength];
+    if (remaining < 0)
+        return;
+    _cursor = (long long)lenght >= remaining ? _streamSize : (int)((long long)_cursor + lenght);
 }
 
 - (NSData *)readDataWithSize:(int)size
 {
-    unsigned char *bytes = [self readBytes:size];
-    return [NSData dataWithBytesNoCopy:bytes length:size];
+    ASSERT_TRHOW_WS_EXCEPTION(size >= 0);
+    unsigned char *bytes = [self readBytes:(unsigned int)size];
+    return [NSData dataWithBytesNoCopy:bytes length:(NSUInteger)size];
 }
 
 - (NSNumber *)readNumber:(int)tag required:(BOOL)required
@@ -276,7 +319,7 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     }
     else
     {
-        [self readHead];
+        [self readHeadChecked];
         switch (_headType) 
         {
             case TARS_TYPE_ZERO:
@@ -310,31 +353,26 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     }
     else
     {
-        [self readHead];
+        [self readHeadChecked];
+        long long length = 0;
         if (_headType == TARS_TYPE_STRING1) 
         {
-            u8 val;
-            _cursor += unpack_8(&val, &_streamBuffer[_cursor]);
-            NSString * str = [[NSString alloc] initWithBytes:&_streamBuffer[_cursor] 
-                                                      length:val 
-                                                    encoding:NSUTF8StringEncoding];
-            _cursor += val;
-            return str ?: @"";
+            length = (u8)[self readInt1];
         }
         else if (_headType == TARS_TYPE_STRING4) 
         {
-            u32 val;
-            _cursor += unpack_32(&val, &_streamBuffer[_cursor]);
-            NSString * str = [[NSString alloc] initWithBytes:&_streamBuffer[_cursor] 
-                                                      length:val 
-                                                    encoding:NSUTF8StringEncoding];
-            _cursor += val;
-            return str ?: @"";
+            length = (u32)[self readInt4];
         }
         else 
         {
             ASSERT_TRHOW_WS_EXCEPTION(0);
         }
+        [self ensureAvailable:length];
+        NSString * str = [[NSString alloc] initWithBytes:&_streamBuffer[_cursor] 
+                                                  length:(NSUInteger)length 
+                                                encoding:NSUTF8StringEncoding];
+        _cursor += (int)length;
+        return str ?: @"";
     }
 }
 
@@ -348,15 +386,72 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     }
     else
     {
-        [self readHead];
+        [self readHeadChecked];
         ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_SIMPLE_LIST);
-        [self readHead];
+        [self readHeadChecked];
         ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_INT1 && _headTag == 0);
-        int size = [self readInt:0];
+        long long size = [self readInt:0];
+        [self ensureAvailable:size];
         void *data = (void *)&_streamBuffer[_cursor];
-        _cursor += size;
-        return [NSMutableData dataWithBytes:data length:size];
+        _cursor += (int)size;
+        return [NSMutableData dataWithBytes:data length:(NSUInteger)size];
     }
+}
+
+- (void)skipToStructEnd
+{
+    for (int level = 1; level >= 1; )
+    {
+        [self readHeadChecked];
+        switch (_headType) 
+        {
+            case TARS_TYPE_INT1:
+                [self advance:1];
+                break;
+            case TARS_TYPE_INT2:
+                [self advance:2];
+                break;
+            case TARS_TYPE_INT4:
+            case TARS_TYPE_FLOAT:
+                [self advance:4];
+                break;
+            case TARS_TYPE_INT8:
+            case TARS_TYPE_DOUBLE:
+                [self advance:8];
+                break;
+            case TARS_TYPE_STRING1:
+                [self advance:(u8)[self readInt1]];
+                break;
+            case TARS_TYPE_STRING4:
+                [self advance:(u32)[self readInt4]];
+                break;
+            case TARS_TYPE_MAP:
+            case TARS_TYPE_LIST:
+            {
+                long long count = [self readInt:0];
+                ASSERT_TRHOW_WS_EXCEPTION(count >= 0 && count <= [self remainingLength]);
+                break;
+            }
+            case TARS_TYPE_STRUCT_S:
+                level++;
+                ASSERT_TRHOW_WS_EXCEPTION(level <= TARS_MAX_NESTING_DEPTH);
+                break;
+            case TARS_TYPE_STRUCT_E:
+                level--;
+                break;
+            case TARS_TYPE_ZERO:
+                break;
+            case TARS_TYPE_SIMPLE_LIST:
+                [self readHeadChecked];
+                ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_INT1 && _headTag == 0);
+                [self advance:[self readInt:0]];
+                break;
+            default:
+                ASSERT_TRHOW_WS_EXCEPTION(0);
+                break;
+        }
+    }
+    ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_STRUCT_E);
 }
 
 - (id)readObject:(int)tag required:(BOOL)required description:(Class)theClass
@@ -369,73 +464,25 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     }
     else
     {
-        [self readHead];
+        [self readHeadChecked];
         ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_STRUCT_S);
         id obj = [[theClass alloc] init];
         [self peakHead];
-        if (_headTag == 0 && _headType == 11) {
-            [self readHead];
+        if (_headTag == 0 && _headType == TARS_TYPE_STRUCT_E) {
+            [self readHeadChecked];
             return obj;
         }
         
         ASSERT_TRHOW_WS_EXCEPTION([obj respondsToSelector:@selector(__unpack:)]);
-        [obj __unpack:self];
-        for (int level = 1; level >= 1; )
-        {
-            [self readHead];
-            switch (_headType) 
-            {
-                case TARS_TYPE_INT1:
-                    _cursor += 1;
-                    break;
-                case TARS_TYPE_INT2:
-                    _cursor += 2;
-                    break;
-                case TARS_TYPE_INT4:
-                case TARS_TYPE_FLOAT:
-                    _cursor += 4;
-                    break;
-                case TARS_TYPE_INT8:
-                case TARS_TYPE_DOUBLE:
-                    _cursor += 8;
-                    break;
-                case TARS_TYPE_STRING1:
-                {
-                    u8 val8;
-                    _cursor += unpack_8(&val8, &_streamBuffer[_cursor]);
-                    _cursor += val8;
-                    break;
-                }
-                case TARS_TYPE_STRING4:
-                {
-                    u32 val32;
-                    _cursor += unpack_32(&val32, &_streamBuffer[_cursor]);
-                    _cursor += val32;
-                    break;    
-                }
-                case TARS_TYPE_MAP:
-                case TARS_TYPE_LIST:
-                    [self readInt:0];
-                    break;
-                case TARS_TYPE_STRUCT_S:
-                    level++;
-                    break;
-                case TARS_TYPE_STRUCT_E:
-                    level--;
-                    break;
-                case TARS_TYPE_ZERO:
-                    break;
-                case TARS_TYPE_SIMPLE_LIST:
-                    [self readHead];
-                    ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_INT1 && _headTag == 0);
-                    _cursor += [self readInt:0];
-                    break;
-                default:
-                    ASSERT_TRHOW_WS_EXCEPTION(0);
-                    break;
-            }
+        ASSERT_TRHOW_WS_EXCEPTION(_nestingDepth < TARS_MAX_NESTING_DEPTH);
+        _nestingDepth++;
+        @try {
+            [obj __unpack:self];
+            [self skipToStructEnd];
         }
-        ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_STRUCT_E);
+        @finally {
+            _nestingDepth--;
+        }
         return obj;
     }
 }
@@ -448,12 +495,16 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
         return nil;
     }
     else {
-        [self readHead];
+        [self readHeadChecked];
         ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_LIST);
-        int count = (int)[self readInt:0];
-        NSMutableArray *array = [NSMutableArray arrayWithCapacity:count];
+        long long count = [self readInt:0];
+        // 每个元素至少占 1 字节（头部），数量不可能超过剩余字节数
+        ASSERT_TRHOW_WS_EXCEPTION(count >= 0 && count <= [self remainingLength]);
+        NSMutableArray *array = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
         for (; count > 0; count--) {
-            [array addObject:[self readAnything:0 required:YES description:description]];
+            id item = [self readAnything:0 required:YES description:description];
+            ASSERT_TRHOW_WS_EXCEPTION(item != nil);
+            [array addObject:item];
         }
         return array;
     }
@@ -469,14 +520,17 @@ static u32 unpack_n(u8* val, u32 size, u8* src)
     }
     else
     {
-        [self readHead];
+        [self readHeadChecked];
         ASSERT_TRHOW_WS_EXCEPTION(_headType == TARS_TYPE_MAP);
-        int count = (int)[self readInt:0];
-        NSMutableDictionary *dictionary = [NSMutableDictionary dictionaryWithCapacity:count];
+        long long count = [self readInt:0];
+        // 每个键值对至少占 2 字节（key/value 各一个头部）
+        ASSERT_TRHOW_WS_EXCEPTION(count >= 0 && count * 2 <= [self remainingLength]);
+        NSMutableDictionary *dictionary = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)count];
         for (; count > 0; count--) 
         {
             id key = [self readAnything:0 required:YES description:description.key];
             id obj = [self readAnything:1 required:YES description:description.value];
+            ASSERT_TRHOW_WS_EXCEPTION(key != nil && obj != nil);
             dictionary[key] = obj;
         };
         return dictionary;
